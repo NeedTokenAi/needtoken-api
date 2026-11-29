@@ -491,18 +491,33 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 			return
 		}
 
-		if allowIps := token.GetIpLimits(); len(allowIps) > 0 {
-			ip := net.ParseIP(c.ClientIP())
+		clientIp := c.ClientIP()
+		userAgent := c.Request.UserAgent()
+		allowIps := token.GetIpLimits()
+		if len(allowIps) > 0 {
+			ip := net.ParseIP(clientIp)
 			if ip == nil {
+				model.RecordTokenRequestObservationAsync(token.Id, token.UserId, clientIp, userAgent, true, "client_ip_unresolved")
 				common.ApiErrorStatus(c, http.StatusForbidden, errors.New(common.TranslateMessage(c, i18n.MsgAuthClientIPUnresolved)))
 				c.Abort()
 				return
 			}
 			if !common.IsIpInCIDRList(ip, allowIps) {
+				model.RecordTokenRequestObservationAsync(token.Id, token.UserId, clientIp, userAgent, true, "whitelist_denied")
 				common.ApiErrorStatus(c, http.StatusForbidden, errors.New(common.TranslateMessage(c, i18n.MsgAuthTokenIPNotAllowed)))
 				c.Abort()
 				return
 			}
+		}
+		if ok, reason := model.CheckTokenDeviceIpPolicy(token.Id, clientIp, allowIps); !ok {
+			model.RecordTokenRequestObservationAsync(token.Id, token.UserId, clientIp, userAgent, true, reason)
+			msgKey := i18n.MsgAuthTokenIPNotAllowed
+			if reason == "client_ip_unresolved" {
+				msgKey = i18n.MsgAuthClientIPUnresolved
+			}
+			common.ApiErrorStatus(c, http.StatusForbidden, errors.New(common.TranslateMessage(c, msgKey)))
+			c.Abort()
+			return
 		}
 
 		userCache, err := model.GetUserCache(token.UserId)
@@ -517,6 +532,8 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 			c.Abort()
 			return
 		}
+
+		model.RecordTokenRequestObservationAsync(token.Id, token.UserId, clientIp, userAgent, false, "")
 
 		c.Set("id", token.UserId)
 		c.Set("token_id", token.Id)
@@ -588,20 +605,32 @@ func TokenAuth() func(c *gin.Context) {
 			return
 		}
 
+		clientIp := c.ClientIP()
+		userAgent := c.Request.UserAgent()
 		allowIps := token.GetIpLimits()
 		if len(allowIps) > 0 {
-			clientIp := c.ClientIP()
 			logger.LogDebug(c, "Token has IP restrictions, checking client IP %s", clientIp)
 			ip := net.ParseIP(clientIp)
 			if ip == nil {
+				model.RecordTokenRequestObservationAsync(token.Id, token.UserId, clientIp, userAgent, true, "client_ip_unresolved")
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthClientIPUnresolved))
 				return
 			}
-			if common.IsIpInCIDRList(ip, allowIps) == false {
+			if !common.IsIpInCIDRList(ip, allowIps) {
+				model.RecordTokenRequestObservationAsync(token.Id, token.UserId, clientIp, userAgent, true, "whitelist_denied")
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenIPNotAllowed), types.ErrorCodeAccessDenied)
 				return
 			}
 			logger.LogDebug(c, "Client IP %s passed the token IP restrictions check", clientIp)
+		}
+		if ok, reason := model.CheckTokenDeviceIpPolicy(token.Id, clientIp, allowIps); !ok {
+			model.RecordTokenRequestObservationAsync(token.Id, token.UserId, clientIp, userAgent, true, reason)
+			if reason == "client_ip_unresolved" {
+				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthClientIPUnresolved))
+				return
+			}
+			abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenIPNotAllowed), types.ErrorCodeAccessDenied)
+			return
 		}
 
 		userCache, err := model.GetUserCache(token.UserId)
@@ -616,6 +645,8 @@ func TokenAuth() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, http.StatusForbidden, common.TranslateMessage(c, i18n.MsgAuthUserBanned))
 			return
 		}
+
+		model.RecordTokenRequestObservationAsync(token.Id, token.UserId, clientIp, userAgent, false, "")
 
 		userCache.WriteContext(c)
 

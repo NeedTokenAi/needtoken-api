@@ -36,6 +36,7 @@ type needTokenAdminTokenDTO struct {
 	CrossGroupRetry    bool     `json:"cross_group_retry"`
 	AutoGroups         []string `json:"auto_groups"`
 	MaskedKey          string   `json:"masked_key"`
+	model.NeedTokenTokenSecurityView
 }
 
 type needTokenAdminTokenRequest struct {
@@ -50,6 +51,7 @@ type needTokenAdminTokenRequest struct {
 	AllowIps           *string              `json:"allow_ips"`
 	CrossGroupRetry    *bool                `json:"cross_group_retry"`
 	AutoGroups         tokenAutoGroupsInput `json:"auto_groups"`
+	model.NeedTokenTokenBindingPatch
 }
 
 func maskAdminTokenKey(rawKey string) string {
@@ -66,7 +68,7 @@ func maskAdminTokenKey(rawKey string) string {
 	return "sk-" + trimmed[:4] + "..." + trimmed[len(trimmed)-4:]
 }
 
-func buildAdminTokenDTO(token *model.Token) *needTokenAdminTokenDTO {
+func buildAdminTokenDTOWithBinding(token *model.Token, binding *model.NeedTokenTokenBinding, nowUnix int64) *needTokenAdminTokenDTO {
 	if token == nil {
 		return nil
 	}
@@ -79,24 +81,33 @@ func buildAdminTokenDTO(token *model.Token) *needTokenAdminTokenDTO {
 		autoGroups = nil
 	}
 	return &needTokenAdminTokenDTO{
-		Id:                 token.Id,
-		UserId:             token.UserId,
-		Name:               token.Name,
-		Status:             token.Status,
-		Group:              token.Group,
-		RemainQuota:        token.RemainQuota,
-		UsedQuota:          token.UsedQuota,
-		UnlimitedQuota:     token.UnlimitedQuota,
-		ExpiredTime:        token.ExpiredTime,
-		CreatedTime:        token.CreatedTime,
-		AccessedTime:       token.AccessedTime,
-		ModelLimitsEnabled: token.ModelLimitsEnabled,
-		ModelLimits:        token.ModelLimits,
-		AllowIps:           token.AllowIps,
-		CrossGroupRetry:    token.CrossGroupRetry,
-		AutoGroups:         autoGroups,
-		MaskedKey:          maskAdminTokenKey(token.Key),
+		Id:                         token.Id,
+		UserId:                     token.UserId,
+		Name:                       token.Name,
+		Status:                     token.Status,
+		Group:                      token.Group,
+		RemainQuota:                token.RemainQuota,
+		UsedQuota:                  token.UsedQuota,
+		UnlimitedQuota:             token.UnlimitedQuota,
+		ExpiredTime:                token.ExpiredTime,
+		CreatedTime:                token.CreatedTime,
+		AccessedTime:               token.AccessedTime,
+		ModelLimitsEnabled:         token.ModelLimitsEnabled,
+		ModelLimits:                token.ModelLimits,
+		AllowIps:                   token.AllowIps,
+		CrossGroupRetry:            token.CrossGroupRetry,
+		AutoGroups:                 autoGroups,
+		MaskedKey:                  maskAdminTokenKey(token.Key),
+		NeedTokenTokenSecurityView: model.BuildNeedTokenTokenSecurityView(token, binding, nowUnix),
 	}
+}
+
+func buildAdminTokenDTO(token *model.Token) *needTokenAdminTokenDTO {
+	if token == nil {
+		return nil
+	}
+	binding, _ := model.GetNeedTokenTokenBindingByTokenID(token.Id)
+	return buildAdminTokenDTOWithBinding(token, binding, common.GetTimestamp())
 }
 
 func populateUsersTwoFAEnabled(users []*model.User) error {
@@ -238,9 +249,20 @@ func AdminGetUserTokens(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	tokenIDs := make([]int, 0, len(tokens))
+	for _, token := range tokens {
+		if token != nil {
+			tokenIDs = append(tokenIDs, token.Id)
+		}
+	}
+	bindings, _ := model.GetNeedTokenTokenBindingsByTokenIDs(tokenIDs)
+	nowUnix := common.GetTimestamp()
 	items := make([]*needTokenAdminTokenDTO, 0, len(tokens))
 	for _, token := range tokens {
-		items = append(items, buildAdminTokenDTO(token))
+		if token == nil {
+			continue
+		}
+		items = append(items, buildAdminTokenDTOWithBinding(token, bindings[token.Id], nowUnix))
 	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(items)
@@ -256,6 +278,15 @@ func AdminCreateUserToken(c *gin.Context) {
 	var req needTokenAdminTokenRequest
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	normalizedAllowIps, err := model.ValidateAndNormalizeAllowIps(req.AllowIps)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := model.ValidateNeedTokenBindingPatch(req.NeedTokenTokenBindingPatch); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 
@@ -329,7 +360,7 @@ func AdminCreateUserToken(c *gin.Context) {
 		UnlimitedQuota:      unlimitedQuota,
 		ModelLimitsEnabled:  modelLimitsEnabled,
 		ModelLimits:         modelLimits,
-		AllowIps:            req.AllowIps,
+		AllowIps:            normalizedAllowIps,
 		Group:               group,
 		CrossGroupRetry:     crossGroupRetry,
 		AllowUserQuotaQuery: true,
@@ -357,7 +388,16 @@ func AdminCreateUserToken(c *gin.Context) {
 		return
 	}
 
-	tokenDTO := buildAdminTokenDTO(&cleanToken)
+	var binding *model.NeedTokenTokenBinding
+	if req.HasChanges() {
+		binding, err = model.UpsertNeedTokenTokenBinding(cleanToken.Id, targetUser.Id, req.NeedTokenTokenBindingPatch)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+
+	tokenDTO := buildAdminTokenDTOWithBinding(&cleanToken, binding, now)
 	recordAdminUserTokenAudit(
 		c,
 		targetUser,
@@ -391,6 +431,15 @@ func AdminUpdateUserToken(c *gin.Context) {
 	var req needTokenAdminTokenRequest
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	normalizedAllowIps, err := model.ValidateAndNormalizeAllowIps(req.AllowIps)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := model.ValidateNeedTokenBindingPatch(req.NeedTokenTokenBindingPatch); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 
@@ -435,8 +484,8 @@ func AdminUpdateUserToken(c *gin.Context) {
 	if req.ModelLimits != nil {
 		cleanToken.ModelLimits = *req.ModelLimits
 	}
-	if req.AllowIps != nil {
-		cleanToken.AllowIps = req.AllowIps
+	if normalizedAllowIps != nil {
+		cleanToken.AllowIps = normalizedAllowIps
 	}
 	if req.Group != nil {
 		cleanToken.Group = *req.Group
@@ -477,7 +526,18 @@ func AdminUpdateUserToken(c *gin.Context) {
 		return
 	}
 
-	changedFields := make([]string, 0, 11)
+	var binding *model.NeedTokenTokenBinding
+	if req.HasChanges() {
+		binding, err = model.UpsertNeedTokenTokenBinding(cleanToken.Id, targetUser.Id, req.NeedTokenTokenBindingPatch)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	} else {
+		binding, _ = model.GetNeedTokenTokenBindingByTokenID(cleanToken.Id)
+	}
+
+	changedFields := make([]string, 0, 14)
 	for _, field := range []struct {
 		name    string
 		changed bool
@@ -494,13 +554,15 @@ func AdminUpdateUserToken(c *gin.Context) {
 			(previous.AllowIps != nil && cleanToken.AllowIps != nil && *previous.AllowIps != *cleanToken.AllowIps)},
 		{"cross_group_retry", previous.CrossGroupRetry != cleanToken.CrossGroupRetry},
 		{"auto_groups", previous.AutoGroups != cleanToken.AutoGroups},
+		{"device_binding", req.BoundDeviceId != nil || req.BoundDeviceIp != nil || req.EnforceDeviceIp != nil},
+		{"reset_ip_anomaly", req.ResetIpAnomaly != nil && *req.ResetIpAnomaly},
 	} {
 		if field.changed {
 			changedFields = append(changedFields, field.name)
 		}
 	}
 
-	tokenDTO := buildAdminTokenDTO(cleanToken)
+	tokenDTO := buildAdminTokenDTOWithBinding(cleanToken, binding, common.GetTimestamp())
 	recordAdminUserTokenAudit(
 		c,
 		targetUser,
@@ -545,6 +607,7 @@ func AdminDeleteUserToken(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	_ = model.DeleteNeedTokenTokenBinding(token.Id)
 
 	recordAdminUserTokenAudit(
 		c,

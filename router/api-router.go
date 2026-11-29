@@ -231,6 +231,7 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.PUT("/subscription/admin/needtoken-users/:id", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.OpsUpdateNeedTokenUser)
 		apiRouter.DELETE("/subscription/admin/needtoken-users/:id", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.OpsDeleteNeedTokenUser)
 		apiRouter.DELETE("/subscription/admin/needtoken-users/:id/2fa", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.OpsDisableNeedTokenUser2FA)
+		apiRouter.POST("/subscription/admin/needtoken-user-token-stats", middleware.DisableCache(), controller.OpsNeedTokenUserTokenSecurityStats)
 		// HMAC-authenticated NeedToken member console endpoints for storefront member center
 		apiRouter.GET("/subscription/admin/needtoken-console/users/:id/tokens", middleware.DisableCache(), controller.MemberConsoleListTokens)
 		apiRouter.POST("/subscription/admin/needtoken-console/users/:id/tokens", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.MemberConsoleCreateToken)

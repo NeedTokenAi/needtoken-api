@@ -307,6 +307,7 @@ func OpsDeleteNeedTokenUser(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to delete user"), gin.H{"code": "delete_failed"})
 		return
 	}
+	_ = model.DeleteNeedTokenTokenBindingsByUserID(userID)
 	recordOpsUserBridgeAudit(c, target.Id, "ops.user.delete", map[string]any{
 		"user_id":               target.Id,
 		"username":              target.Username,
@@ -354,4 +355,31 @@ func OpsDisableNeedTokenUser2FA(c *gin.Context) {
 		"username": target.Username,
 	})
 	common.ApiSuccess(c, gin.H{"disabled": true, "user_id": target.Id})
+}
+
+type opsUserTokenStatsRequest struct {
+	UserIds []int `json:"user_ids"`
+}
+
+func OpsNeedTokenUserTokenSecurityStats(c *gin.Context) {
+	rawBody, ok := verifyOpsUserAdminHMAC(c)
+	if !ok {
+		return
+	}
+	var req opsUserTokenStatsRequest
+	if len(rawBody) > 0 {
+		if err := common.Unmarshal(rawBody, &req); err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"), gin.H{"code": "invalid_request"})
+			return
+		}
+	}
+	if len(req.UserIds) > 500 {
+		req.UserIds = req.UserIds[:500]
+	}
+	stats, err := model.GetNeedTokenUserTokenSecurityStats(req.UserIds)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{"stats": stats})
 }

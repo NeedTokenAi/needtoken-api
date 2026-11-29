@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -17,6 +18,8 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -33,7 +36,7 @@ func TestMemberConsoleLifecycleAndSecurity(t *testing.T) {
 	common.RedisEnabled = false
 	db, err := gorm.Open(sqlite.Open("file:member_console_test?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Log{}, &model.QuotaData{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.Task{}, &model.Midjourney{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.NeedTokenTokenBinding{}, &model.Log{}, &model.QuotaData{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.Task{}, &model.Midjourney{}))
 	model.DB = db
 	model.LOG_DB = db
 	fixedNow := time.Now().UTC().Truncate(time.Second)
@@ -809,4 +812,307 @@ func TestMemberConsoleLogsBalanceAfterQuotaReplay(t *testing.T) {
 	assert.Nil(t, byToken["SubPure"].BalanceAfterQuota)
 	require.NotNil(t, byToken["Key1"].BalanceAfterQuota)
 	assert.Equal(t, int64(2500), *byToken["Key1"].BalanceAfterQuota)
+}
+
+func TestMemberConsoleTokenDeviceWhitelistAndIPAnomaly(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const secret = "0123456789abcdef0123456789abcdef0123456789abcdef"
+	t.Setenv("NEEDTOKEN_LINKING_SECRET", secret)
+
+	origDB := model.DB
+	origNow := accountLinkNow
+	origRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	db, err := gorm.Open(sqlite.Open("file:member_console_token_sec_test?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.NeedTokenTokenBinding{}, &model.UserSubscription{}, &model.SubscriptionPlan{}))
+	model.DB = db
+	fixedNow := time.Now().UTC().Truncate(time.Second)
+	accountLinkNow = func() time.Time { return fixedNow }
+	t.Cleanup(func() {
+		model.DB = origDB
+		accountLinkNow = origNow
+		common.RedisEnabled = origRedis
+	})
+
+	member := &model.User{
+		Username:    "sec_member",
+		DisplayName: "Sec Member",
+		Role:        common.RoleCommonUser,
+		Status:      common.UserStatusEnabled,
+		Group:       "default",
+		AffCode:     "aff_sec",
+	}
+	require.NoError(t, db.Create(member).Error)
+
+	r := gin.New()
+	grp := r.Group("/api/subscription/admin/needtoken-console")
+	grp.GET("/users/:id/tokens", MemberConsoleListTokens)
+	grp.POST("/users/:id/tokens", MemberConsoleCreateToken)
+	grp.PUT("/users/:id/tokens/:token_id", MemberConsoleUpdateToken)
+	grp.DELETE("/users/:id/tokens/:token_id", MemberConsoleDeleteToken)
+	r.POST("/api/subscription/admin/needtoken-user-token-stats", OpsNeedTokenUserTokenSecurityStats)
+
+	doConsole := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		ts := strconv.FormatInt(fixedNow.Unix(), 10)
+		sig := computeMemberConsoleSignature([]byte(secret), method, req.URL.Path, req.URL.RawQuery, ts, []byte(body))
+		req.Header.Set("X-NeedToken-Timestamp", ts)
+		req.Header.Set("X-NeedToken-Signature", sig)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	userTokensPath := "/api/subscription/admin/needtoken-console/users/" + strconv.Itoa(member.Id) + "/tokens"
+
+	// 1. Invalid allow_ips must fail validation.
+	badCreate := doConsole(http.MethodPost, userTokensPath, `{"name":"BadIP","group":"default","allow_ips":"not-an-ip"}`)
+	require.Equal(t, http.StatusOK, badCreate.Code)
+	var badResp struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(badCreate.Body.Bytes(), &badResp))
+	assert.False(t, badResp.Success)
+
+	// 2. Create token with device binding + CIDR/IP whitelist.
+	goodCreate := doConsole(http.MethodPost, userTokensPath, `{
+		"name":"Cursor Mac",
+		"group":"default",
+		"allow_ips":"203.0.113.10, 198.51.100.0/24",
+		"bound_device_id":"dev_mac_01",
+		"bound_device_name":"MacBook Pro · Chrome",
+		"bound_device_ip":"203.0.113.10",
+		"enforce_device_ip":true
+	}`)
+	require.Equal(t, http.StatusOK, goodCreate.Code)
+	var createResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Key   string                `json:"key"`
+			Token memberConsoleTokenDTO `json:"token"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(goodCreate.Body.Bytes(), &createResp))
+	require.True(t, createResp.Success)
+	tok := createResp.Data.Token
+	assert.True(t, tok.DeviceLinked)
+	assert.Equal(t, "dev_mac_01", tok.BoundDeviceId)
+	assert.Equal(t, "MacBook Pro · Chrome", tok.BoundDeviceName)
+	assert.Equal(t, "203.0.113.10", tok.BoundDeviceIp)
+	assert.True(t, tok.EnforceDeviceIp)
+	assert.True(t, tok.WhitelistEnabled)
+	assert.Equal(t, 2, tok.WhitelistCount)
+	assert.Equal(t, []string{"203.0.113.10", "198.51.100.0/24"}, tok.WhitelistIps)
+	assert.False(t, tok.IpMismatch)
+
+	// 3. EnforceDeviceIp check: bound IP allowed, explicit CIDR allowed, random IP rejected.
+	allowed, reason := model.CheckTokenDeviceIpPolicy(tok.Id, "203.0.113.10", tok.WhitelistIps)
+	assert.True(t, allowed)
+	assert.Empty(t, reason)
+
+	allowedCIDR, _ := model.CheckTokenDeviceIpPolicy(tok.Id, "198.51.100.42", tok.WhitelistIps)
+	assert.True(t, allowedCIDR)
+
+	deniedOther, denyReason := model.CheckTokenDeviceIpPolicy(tok.Id, "192.0.2.99", nil)
+	assert.False(t, deniedOther)
+	assert.Equal(t, "device_ip_mismatch", denyReason)
+
+	// 4. Record multi-IP + drift + blocked observations and verify ip_mismatch detection.
+	nowUnix := time.Now().Unix()
+	require.NoError(t, model.RecordTokenRequestObservationSync(tok.Id, member.Id, "203.0.113.10", "claude-code/1.0", false, "", nowUnix-60))
+	require.NoError(t, model.RecordTokenRequestObservationSync(tok.Id, member.Id, "198.51.100.42", "Cursor/0.48", false, "", nowUnix-30))
+	require.NoError(t, model.RecordTokenRequestObservationSync(tok.Id, member.Id, "192.0.2.99", "curl/8.0", true, "whitelist_denied", nowUnix-10))
+
+	listRec := doConsole(http.MethodGet, userTokensPath, "")
+	require.Equal(t, http.StatusOK, listRec.Code)
+	var listResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Items []memberConsoleTokenDTO `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(listRec.Body.Bytes(), &listResp))
+	require.Len(t, listResp.Data.Items, 1)
+	observed := listResp.Data.Items[0]
+	assert.True(t, observed.IpMismatch)
+	assert.Equal(t, 2, observed.DistinctIpCount24h)
+	assert.Equal(t, int64(1), observed.BlockedAttemptCount)
+	assert.Equal(t, "192.0.2.99", observed.LastBlockedIp)
+	assert.Equal(t, []string{"multi_ip", "device_ip_drift", "whitelist_blocked"}, observed.IpMismatchReasons)
+
+	// 5. Ops batch stats endpoint reflects security posture.
+	statsBody := `{"user_ids":[` + strconv.Itoa(member.Id) + `]}`
+	statsPath := "/api/subscription/admin/needtoken-user-token-stats"
+	ts := strconv.FormatInt(fixedNow.Unix(), 10)
+	opsSig := computeOpsUserAdminSignature([]byte(secret), http.MethodPost, statsPath, ts, []byte(statsBody))
+	statsReq := httptest.NewRequest(http.MethodPost, statsPath, bytes.NewBufferString(statsBody))
+	statsReq.Header.Set("Content-Type", "application/json")
+	statsReq.Header.Set("X-NeedToken-Timestamp", ts)
+	statsReq.Header.Set("X-NeedToken-Signature", opsSig)
+	statsRec := httptest.NewRecorder()
+	r.ServeHTTP(statsRec, statsReq)
+	require.Equal(t, http.StatusOK, statsRec.Code)
+	var statsResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Stats map[string]model.NeedTokenUserTokenSecurityStat `json:"stats"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(statsRec.Body.Bytes(), &statsResp))
+	require.True(t, statsResp.Success)
+	st := statsResp.Data.Stats[strconv.Itoa(member.Id)]
+	assert.Equal(t, 1, st.TokenCount)
+	assert.Equal(t, 1, st.DeviceLinkedTokenCount)
+	assert.Equal(t, 1, st.WhitelistTokenCount)
+	assert.Equal(t, 1, st.IpMismatchTokenCount)
+	assert.Equal(t, 1, st.BlockedTokenCount)
+
+	// 6. Reset IP anomaly + unbind device clears mismatch & association.
+	updRec := doConsole(http.MethodPut, userTokensPath+"/"+strconv.Itoa(tok.Id), `{"reset_ip_anomaly":true,"bound_device_id":"","allow_ips":""}`)
+	require.Equal(t, http.StatusOK, updRec.Code)
+	var updResp struct {
+		Success bool                  `json:"success"`
+		Data    memberConsoleTokenDTO `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(updRec.Body.Bytes(), &updResp))
+	require.True(t, updResp.Success)
+	assert.False(t, updResp.Data.DeviceLinked)
+	assert.False(t, updResp.Data.WhitelistEnabled)
+	assert.False(t, updResp.Data.IpMismatch)
+	assert.Equal(t, int64(0), updResp.Data.BlockedAttemptCount)
+}
+
+func TestNeedTokenTokenBindingMigrationUpgradeAndIdempotency(t *testing.T) {
+	runDialect := func(t *testing.T, db *gorm.DB, dialect common.DatabaseType) {
+		t.Helper()
+		origDB, origLogDB := model.DB, model.LOG_DB
+		origMain, origLog := common.MainDatabaseType(), common.LogDatabaseType()
+		origRedis := common.RedisEnabled
+		model.DB, model.LOG_DB = db, db
+		common.SetDatabaseTypes(dialect, dialect)
+		common.RedisEnabled = false
+		t.Cleanup(func() {
+			model.DB, model.LOG_DB = origDB, origLogDB
+			common.SetDatabaseTypes(origMain, origLog)
+			common.RedisEnabled = origRedis
+		})
+
+		// 1. Simulate a pre-upgrade database containing User + Token rows without NeedTokenTokenBinding.
+		_ = db.Migrator().DropTable(&model.NeedTokenTokenBinding{}, &model.Token{}, &model.User{})
+		require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}))
+		require.False(t, db.Migrator().HasTable(&model.NeedTokenTokenBinding{}))
+
+		legacyUser := model.User{
+			Username: "legacy_u_" + string(dialect),
+			Password: "hashed-password",
+			Role:     common.RoleCommonUser,
+			Status:   common.UserStatusEnabled,
+			Group:    "default",
+			AffCode:  "lg_" + string(dialect),
+		}
+		require.NoError(t, db.Create(&legacyUser).Error)
+		allowIP := "203.0.113.10"
+		legacyTok := model.Token{
+			UserId:      legacyUser.Id,
+			Key:         "sk-legacy-tok-" + string(dialect) + "-0123456789",
+			Name:        "Legacy Key",
+			Status:      common.TokenStatusEnabled,
+			Group:       "default",
+			RemainQuota: 100000,
+			AllowIps:    &allowIP,
+		}
+		require.NoError(t, db.Create(&legacyTok).Error)
+
+		// 2. Upgrade migration run twice to prove idempotency and preservation of existing rows.
+		require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.NeedTokenTokenBinding{}))
+		require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.NeedTokenTokenBinding{}))
+		require.True(t, db.Migrator().HasTable(&model.NeedTokenTokenBinding{}))
+
+		var preservedTok model.Token
+		require.NoError(t, db.First(&preservedTok, legacyTok.Id).Error)
+		assert.Equal(t, "Legacy Key", preservedTok.Name)
+		require.NotNil(t, preservedTok.AllowIps)
+		assert.Equal(t, "203.0.113.10", *preservedTok.AllowIps)
+
+		// 3. Unique constraint on token_id + CRUD + observation + stats.
+		devID := "dev_" + string(dialect)
+		devName := "Workstation"
+		devIP := "203.0.113.10"
+		enforce := true
+		_, err := model.UpsertNeedTokenTokenBinding(legacyTok.Id, legacyUser.Id, model.NeedTokenTokenBindingPatch{
+			BoundDeviceId:   &devID,
+			BoundDeviceName: &devName,
+			BoundDeviceIp:   &devIP,
+			EnforceDeviceIp: &enforce,
+		})
+		require.NoError(t, err)
+
+		dup := model.NeedTokenTokenBinding{
+			TokenId:   legacyTok.Id,
+			UserId:    legacyUser.Id,
+			CreatedAt: 1700000000,
+			UpdatedAt: 1700000000,
+		}
+		assert.Error(t, db.Create(&dup).Error, "unique index on token_id must reject duplicate binding row")
+
+		nowUnix := time.Now().Unix()
+		require.NoError(t, model.RecordTokenRequestObservationSync(legacyTok.Id, legacyUser.Id, "203.0.113.10", "SDK/1.0", false, "", nowUnix-60))
+		require.NoError(t, model.RecordTokenRequestObservationSync(legacyTok.Id, legacyUser.Id, "198.51.100.77", "SDK/1.0", true, "device_ip_denied", nowUnix-5))
+
+		stats, err := model.GetNeedTokenUserTokenSecurityStats([]int{legacyUser.Id})
+		require.NoError(t, err)
+		st := stats[legacyUser.Id]
+		assert.Equal(t, 1, st.TokenCount)
+		assert.Equal(t, 1, st.DeviceLinkedTokenCount)
+		assert.Equal(t, 1, st.WhitelistTokenCount)
+		assert.Equal(t, 1, st.IpMismatchTokenCount)
+		assert.Equal(t, 1, st.BlockedTokenCount)
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		db, err := gorm.Open(sqlite.Open("file:needtoken_tok_mig_sqlite?mode=memory&cache=shared"), &gorm.Config{})
+		require.NoError(t, err)
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		sqlDB.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = sqlDB.Close() })
+		runDialect(t, db, common.DatabaseTypeSQLite)
+	})
+
+	t.Run("postgres", func(t *testing.T) {
+		dsn := os.Getenv("TEST_POSTGRES_DSN")
+		if dsn == "" {
+			t.Skip("TEST_POSTGRES_DSN is not configured")
+		}
+		db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+		require.NoError(t, err)
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = db.Migrator().DropTable(&model.NeedTokenTokenBinding{}, &model.Token{}, &model.User{})
+			_ = sqlDB.Close()
+		})
+		runDialect(t, db, common.DatabaseTypePostgreSQL)
+	})
+
+	t.Run("mysql", func(t *testing.T) {
+		dsn := os.Getenv("TEST_MYSQL_DSN")
+		if dsn == "" {
+			t.Skip("TEST_MYSQL_DSN is not configured")
+		}
+		db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{})
+		require.NoError(t, err)
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = db.Migrator().DropTable(&model.NeedTokenTokenBinding{}, &model.Token{}, &model.User{})
+			_ = sqlDB.Close()
+		})
+		runDialect(t, db, common.DatabaseTypeMySQL)
+	})
 }

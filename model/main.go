@@ -353,6 +353,7 @@ func migrateDB() error {
 		&ExternalGrant{},
 		&NeedTokenBillingRefund{},
 		&NeedTokenBillingShortfall{},
+		&NeedTokenTokenBinding{},
 		&Ability{},
 		&Log{},
 		&Midjourney{},
