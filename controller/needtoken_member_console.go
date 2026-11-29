@@ -49,6 +49,7 @@ type memberConsoleTokenDTO struct {
 	AllowIps           *string  `json:"allow_ips"`
 	CrossGroupRetry    bool     `json:"cross_group_retry"`
 	AutoGroups         []string `json:"auto_groups"`
+	model.NeedTokenTokenSecurityView
 }
 
 type memberConsoleLogDTO struct {
@@ -58,6 +59,7 @@ type memberConsoleLogDTO struct {
 	ModelName           string `json:"model_name"`
 	TokenName           string `json:"token_name"`
 	Group               string `json:"group"`
+	Ip                  string `json:"ip,omitempty"`
 	PromptTokens        int    `json:"prompt_tokens"`
 	CompletionTokens    int    `json:"completion_tokens"`
 	Quota               int    `json:"quota"`
@@ -151,7 +153,7 @@ func verifyMemberConsoleRequest(c *gin.Context) (*model.User, []byte, bool) {
 	return user, rawBody, true
 }
 
-func buildMemberConsoleTokenDTO(tok *model.Token) memberConsoleTokenDTO {
+func buildMemberConsoleTokenDTOWithBinding(tok *model.Token, binding *model.NeedTokenTokenBinding, nowUnix int64) memberConsoleTokenDTO {
 	autoGroups, _ := tok.GetAutoGroups()
 	if len(autoGroups) == 0 {
 		autoGroups = nil
@@ -161,25 +163,31 @@ func buildMemberConsoleTokenDTO(tok *model.Token) memberConsoleTokenDTO {
 		fullKey = "sk-" + fullKey
 	}
 	return memberConsoleTokenDTO{
-		Id:                 tok.Id,
-		UserId:             tok.UserId,
-		Name:               tok.Name,
-		Key:                fullKey,
-		MaskedKey:          maskAdminTokenKey(tok.Key),
-		Status:             tok.Status,
-		Group:              tok.Group,
-		RemainQuota:        tok.RemainQuota,
-		UsedQuota:          tok.UsedQuota,
-		UnlimitedQuota:     tok.UnlimitedQuota,
-		ExpiredTime:        tok.ExpiredTime,
-		CreatedTime:        tok.CreatedTime,
-		AccessedTime:       tok.AccessedTime,
-		ModelLimitsEnabled: tok.ModelLimitsEnabled,
-		ModelLimits:        tok.ModelLimits,
-		AllowIps:           tok.AllowIps,
-		CrossGroupRetry:    tok.CrossGroupRetry,
-		AutoGroups:         autoGroups,
+		Id:                         tok.Id,
+		UserId:                     tok.UserId,
+		Name:                       tok.Name,
+		Key:                        fullKey,
+		MaskedKey:                  maskAdminTokenKey(tok.Key),
+		Status:                     tok.Status,
+		Group:                      tok.Group,
+		RemainQuota:                tok.RemainQuota,
+		UsedQuota:                  tok.UsedQuota,
+		UnlimitedQuota:             tok.UnlimitedQuota,
+		ExpiredTime:                tok.ExpiredTime,
+		CreatedTime:                tok.CreatedTime,
+		AccessedTime:               tok.AccessedTime,
+		ModelLimitsEnabled:         tok.ModelLimitsEnabled,
+		ModelLimits:                tok.ModelLimits,
+		AllowIps:                   tok.AllowIps,
+		CrossGroupRetry:            tok.CrossGroupRetry,
+		AutoGroups:                 autoGroups,
+		NeedTokenTokenSecurityView: model.BuildNeedTokenTokenSecurityView(tok, binding, nowUnix),
 	}
+}
+
+func buildMemberConsoleTokenDTO(tok *model.Token) memberConsoleTokenDTO {
+	binding, _ := model.GetNeedTokenTokenBindingByTokenID(tok.Id)
+	return buildMemberConsoleTokenDTOWithBinding(tok, binding, common.GetTimestamp())
 }
 
 type memberConsoleGroupMetaDTO struct {
@@ -393,12 +401,20 @@ func MemberConsoleListTokens(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	tokenIDs := make([]int, 0, len(tokens))
+	for _, tok := range tokens {
+		if tok != nil {
+			tokenIDs = append(tokenIDs, tok.Id)
+		}
+	}
+	bindings, _ := model.GetNeedTokenTokenBindingsByTokenIDs(tokenIDs)
+	nowUnix := common.GetTimestamp()
 	items := make([]memberConsoleTokenDTO, 0, len(tokens))
 	for _, tok := range tokens {
 		if tok == nil {
 			continue
 		}
-		items = append(items, buildMemberConsoleTokenDTO(tok))
+		items = append(items, buildMemberConsoleTokenDTOWithBinding(tok, bindings[tok.Id], nowUnix))
 	}
 
 	activeSubs, err := model.GetAllActiveUserSubscriptions(user.Id)
@@ -436,6 +452,15 @@ func MemberConsoleCreateToken(c *gin.Context) {
 	var req needTokenAdminTokenRequest
 	if err := common.Unmarshal(rawBody, &req); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	normalizedAllowIps, err := model.ValidateAndNormalizeAllowIps(req.AllowIps)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := model.ValidateNeedTokenBindingPatch(req.NeedTokenTokenBindingPatch); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 
@@ -537,7 +562,7 @@ func MemberConsoleCreateToken(c *gin.Context) {
 		UnlimitedQuota:      unlimitedQuota,
 		ModelLimitsEnabled:  modelLimitsEnabled,
 		ModelLimits:         modelLimits,
-		AllowIps:            req.AllowIps,
+		AllowIps:            normalizedAllowIps,
 		Group:               group,
 		CrossGroupRetry:     crossGroupRetry,
 		AllowUserQuotaQuery: true,
@@ -557,7 +582,16 @@ func MemberConsoleCreateToken(c *gin.Context) {
 		return
 	}
 
-	dto := buildMemberConsoleTokenDTO(&cleanToken)
+	var binding *model.NeedTokenTokenBinding
+	if req.HasChanges() {
+		binding, err = model.UpsertNeedTokenTokenBinding(cleanToken.Id, user.Id, req.NeedTokenTokenBindingPatch)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+
+	dto := buildMemberConsoleTokenDTOWithBinding(&cleanToken, binding, now)
 	common.ApiSuccess(c, gin.H{
 		"key":   dto.Key,
 		"token": dto,
@@ -579,6 +613,15 @@ func MemberConsoleUpdateToken(c *gin.Context) {
 	var req needTokenAdminTokenRequest
 	if err := common.Unmarshal(rawBody, &req); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	normalizedAllowIps, err := model.ValidateAndNormalizeAllowIps(req.AllowIps)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := model.ValidateNeedTokenBindingPatch(req.NeedTokenTokenBindingPatch); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 
@@ -624,8 +667,8 @@ func MemberConsoleUpdateToken(c *gin.Context) {
 	if req.ModelLimits != nil {
 		cleanToken.ModelLimits = strings.TrimSpace(*req.ModelLimits)
 	}
-	if req.AllowIps != nil {
-		cleanToken.AllowIps = req.AllowIps
+	if normalizedAllowIps != nil {
+		cleanToken.AllowIps = normalizedAllowIps
 	}
 	var explicitAutoGroups []string
 	explicitAutoSet := false
@@ -709,7 +752,17 @@ func MemberConsoleUpdateToken(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, buildMemberConsoleTokenDTO(cleanToken))
+	var binding *model.NeedTokenTokenBinding
+	if req.HasChanges() {
+		binding, err = model.UpsertNeedTokenTokenBinding(cleanToken.Id, user.Id, req.NeedTokenTokenBindingPatch)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	} else {
+		binding, _ = model.GetNeedTokenTokenBindingByTokenID(cleanToken.Id)
+	}
+	common.ApiSuccess(c, buildMemberConsoleTokenDTOWithBinding(cleanToken, binding, common.GetTimestamp()))
 }
 
 func MemberConsoleDeleteToken(c *gin.Context) {
@@ -732,6 +785,7 @@ func MemberConsoleDeleteToken(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	_ = model.DeleteNeedTokenTokenBinding(tokenID)
 	common.ApiSuccess(c, gin.H{"deleted": true, "token_id": tokenID})
 }
 
@@ -900,6 +954,7 @@ func MemberConsoleListLogs(c *gin.Context) {
 			ModelName:           row.ModelName,
 			TokenName:           row.TokenName,
 			Group:               row.Group,
+			Ip:                  row.Ip,
 			PromptTokens:        row.PromptTokens,
 			CompletionTokens:    row.CompletionTokens,
 			Quota:               row.Quota,
