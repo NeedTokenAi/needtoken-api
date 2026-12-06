@@ -4,10 +4,10 @@ import {
   APP_PORT,
   INACTIVITY_TIMEOUT_MS,
   PROBE_ATTEMPTS,
+  START_COMMAND,
   awaitInstance,
   containerNotReadyError,
   containerRequest,
-  emitRedisShapeOnce,
   ensureContainerStarted,
   residentStub,
   startupFailureResponse,
@@ -20,7 +20,6 @@ export class NeedtokenApiContainer extends DurableObject {
     this.starting = undefined;
     this.portReady = false;
     this.loadedEnvFingerprint = undefined;
-    this.redisShapeState = { logged: false };
     const container = ctx.container;
     if (container?.running) {
       void ctx.blockConcurrencyWhile(() => container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS));
@@ -57,48 +56,33 @@ export class NeedtokenApiContainer extends DurableObject {
 
   async startContainer() {
     const container = this.ctx.container;
-    const containerRunning = container?.running === true;
-    let startWithInternet = false;
-    try {
-      const outcome = await ensureContainerStarted(
-        container,
-        this.ctx.storage,
-        this.env,
-        (env) => {
-          // Image and instance size come from wrangler.jsonc. enableInternet is
-          // required when options are passed. This process calls Neon, Upstash,
-          // and upstream APIs.
-          startWithInternet = true;
-          this.portReady = false;
-          container.start({
-            enableInternet: true,
-            env,
-          });
-        },
-        this.loadedEnvFingerprint,
-      );
-      this.loadedEnvFingerprint = outcome.fingerprint;
-      await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
-      await waitForPort(
-        () => container.getTcpPort(APP_PORT).fetch("http://container/", {
-          signal: AbortSignal.timeout(1000),
-        }),
-        (ms) => scheduler.wait(ms),
-        PROBE_ATTEMPTS,
-      );
-      this.portReady = true;
-    } finally {
-      // One record per Durable Object lifetime. This is the Worker binding,
-      // not the environment already given to a running container.
-      emitRedisShapeOnce(
-        this.redisShapeState,
-        (record) => {
-          console.log(JSON.stringify(record));
-        },
-        this.env?.REDIS_CONN_STRING,
-        { containerRunning, startWithInternet },
-      );
-    }
+    const outcome = await ensureContainerStarted(
+      container,
+      this.ctx.storage,
+      this.env,
+      (env) => {
+        // Image and instance size come from wrangler.jsonc. enableInternet is
+        // required when options are passed. This process calls Neon and
+        // upstream APIs, while Redis runs locally inside the container.
+        this.portReady = false;
+        container.start({
+          entrypoint: START_COMMAND,
+          enableInternet: true,
+          env,
+        });
+      },
+      this.loadedEnvFingerprint,
+    );
+    this.loadedEnvFingerprint = outcome.fingerprint;
+    await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+    await waitForPort(
+      () => container.getTcpPort(APP_PORT).fetch("http://container/", {
+        signal: AbortSignal.timeout(1000),
+      }),
+      (ms) => scheduler.wait(ms),
+      PROBE_ATTEMPTS,
+    );
+    this.portReady = true;
   }
 }
 
