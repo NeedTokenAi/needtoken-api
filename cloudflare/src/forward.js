@@ -3,6 +3,12 @@ import { isEdgeOnlyEnvKey, stripEdgeGateHeaders } from "./admin_gate.js";
 // App port the Worker dials. The container is given the same port below.
 export const APP_PORT = 8080;
 
+// Cloudflare Container 启动命令：先拉起容器内本地 Redis，再执行 /new-api。
+export const START_COMMAND = [
+  "/usr/local/bin/cloudflare-entrypoint.sh",
+  "/new-api",
+];
+
 // One Durable Object name. max_instances 2 would allow a second container,
 // and each container runs the in-process loops. Only this name is used.
 export const INSTANCE_NAME = "instance-0";
@@ -82,85 +88,6 @@ export async function ensureContainerStarted(container, storage, env, startConta
     await storage.put(ENV_FINGERPRINT_KEY, fingerprint);
   }
   return { started: true, restarted: false, fingerprint };
-}
-
-// Non-secret hostname used only for an equality check. It contains no credential.
-// The check reads the Worker REDIS_CONN_STRING binding. It does not read the
-// environment of a container that is already running.
-export const EXPECTED_REDIS_HOST = "noble-sole-112190.upstash.io";
-
-function invalidRedisShape() {
-  return {
-    valid: false,
-    schemeRediss: false,
-    hostMatch: false,
-    port6379: false,
-    passwordPresent: false,
-  };
-}
-
-// Shape of the Worker binding only. An omitted port on redis: or rediss: is
-// 6379: WHATWG URL reports that port as "", and go-redis ParseURL uses 6379 for
-// both schemes. An explicit port matches only the decimal string "6379".
-// Any other URL, including a parser failure, is all false. The thrown parse
-// error is discarded and no part of the input is returned.
-export function redisBindingShape(value) {
-  if (typeof value !== "string" || value.length === 0 || value.length > 8192) {
-    return invalidRedisShape();
-  }
-  if (/[\u0000-\u001f\u007f]/.test(value)) {
-    return invalidRedisShape();
-  }
-  let parsed;
-  try {
-    parsed = new URL(value);
-  } catch {
-    return invalidRedisShape();
-  }
-  if (parsed.protocol !== "redis:" && parsed.protocol !== "rediss:") {
-    return invalidRedisShape();
-  }
-  if (parsed.hash !== "" || parsed.hostname === "") {
-    return invalidRedisShape();
-  }
-  const path = parsed.pathname;
-  if (!(path === "" || path === "/" || /^\/[0-9]+$/.test(path))) {
-    return invalidRedisShape();
-  }
-  const port6379 = parsed.port === "" || parsed.port === "6379";
-  return {
-    valid: true,
-    schemeRediss: parsed.protocol === "rediss:",
-    hostMatch: parsed.hostname === EXPECTED_REDIS_HOST,
-    port6379,
-    passwordPresent: parsed.password !== "",
-  };
-}
-
-export function emitRedisShapeOnce(state, emit, value, runtime) {
-  if (!state || state.logged === true) {
-    return false;
-  }
-  state.logged = true;
-  const shape = redisBindingShape(value);
-  const record = {
-    event: "redis_binding_shape",
-    source: "worker-binding",
-    containerEnvChecked: false,
-    valid: shape.valid === true,
-    schemeRediss: shape.schemeRediss === true,
-    hostMatch: shape.hostMatch === true,
-    port6379: shape.port6379 === true,
-    passwordPresent: shape.passwordPresent === true,
-    containerRunning: runtime?.containerRunning === true,
-    startWithInternet: runtime?.startWithInternet === true,
-  };
-  try {
-    emit(record);
-  } catch {
-    // Keep startup independent of logging. Do not read the thrown value.
-  }
-  return true;
 }
 
 // Rewrite the URL to http://container and copy the original Request so the
