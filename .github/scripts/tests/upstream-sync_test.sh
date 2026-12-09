@@ -43,6 +43,7 @@ for p in \
   "model/needtoken_billing_shortfall.go" \
   "main.go" \
   "service/needtoken_billing_recovery.go" \
+  "service/system_task.go" \
   "VERSION" \
   "web/index.html" \
   "web/public/favicon.ico" \

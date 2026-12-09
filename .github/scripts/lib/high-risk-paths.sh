@@ -40,7 +40,7 @@ is_high_risk_path() {
     # NeedToken 二开保护区
     VERSION | main.go | controller/needtoken_* | controller/external_grant* | \
       service/billing_session.go | service/funding_source.go | service/group.go | \
-      service/needtoken_* | \
+      service/needtoken_* | service/system_task.go | \
       web/index.html | web/public/* | \
       web/src/routes/_authenticated/account-link.tsx | \
       "web/src/routes/(auth)/oauth.tsx" | \

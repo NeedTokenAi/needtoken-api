@@ -548,3 +548,25 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
 }
+
+func TestShouldSkipSuccessReadAccessTokenAudit(t *testing.T) {
+	newCtx := func(method string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(method, "/api/subscription/admin/plans", nil)
+		return c
+	}
+
+	t.Setenv("NEEDTOKEN_AUDIT_SKIP_SUCCESS_GET", "")
+	assert.False(t, shouldSkipSuccessReadAccessTokenAudit(newCtx(http.MethodGet), http.StatusOK, true))
+
+	t.Setenv("NEEDTOKEN_AUDIT_SKIP_SUCCESS_GET", "true")
+	assert.True(t, shouldSkipSuccessReadAccessTokenAudit(newCtx(http.MethodGet), http.StatusOK, true))
+	assert.True(t, shouldSkipSuccessReadAccessTokenAudit(newCtx(http.MethodHead), http.StatusNoContent, true))
+	// Security-relevant failures and all mutating methods MUST still be audited (OWASP ASVS).
+	assert.False(t, shouldSkipSuccessReadAccessTokenAudit(newCtx(http.MethodGet), http.StatusOK, false))
+	assert.False(t, shouldSkipSuccessReadAccessTokenAudit(newCtx(http.MethodGet), http.StatusUnauthorized, false))
+	assert.False(t, shouldSkipSuccessReadAccessTokenAudit(newCtx(http.MethodGet), http.StatusForbidden, false))
+	assert.False(t, shouldSkipSuccessReadAccessTokenAudit(newCtx(http.MethodPost), http.StatusOK, true))
+	assert.False(t, shouldSkipSuccessReadAccessTokenAudit(newCtx(http.MethodPut), http.StatusOK, true))
+	assert.False(t, shouldSkipSuccessReadAccessTokenAudit(newCtx(http.MethodDelete), http.StatusOK, true))
+}
