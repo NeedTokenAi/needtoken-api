@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,7 +28,17 @@ const (
 	// pass runs, independent of how often the runner wakes to claim tasks.
 	systemTaskSchedulerInterval = 15 * time.Second
 	systemTaskStaleLockInterval = 30 * time.Second
+	systemTaskHistoryPruneEvery = 6 * time.Hour
 )
+
+func resolveSystemTaskIdleInterval() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("NEEDTOKEN_SYSTEM_TASK_IDLE_SECONDS")); raw != "" {
+		if secs, err := strconv.Atoi(raw); err == nil && secs >= 15 && secs <= 600 {
+			return time.Duration(secs) * time.Second
+		}
+	}
+	return systemTaskRunnerIdleInterval
+}
 
 // SystemTaskHandler executes a claimed task of a specific type. Run owns the
 // task lifecycle from claim to terminal state: it MUST call
@@ -128,27 +141,37 @@ func StartSystemTaskRunner() {
 
 		runnerID := fmt.Sprintf("%s-%s", common.NodeName, common.GetRandomString(8))
 		gopool.Go(func() {
-			logger.LogInfo(context.Background(), common.LogText("system task runner started: runner=%s idle_interval=%s", runnerID, systemTaskRunnerIdleInterval))
+			idleInterval := resolveSystemTaskIdleInterval()
+			schedulerInterval := max(systemTaskSchedulerInterval, idleInterval)
+			staleLockInterval := max(systemTaskStaleLockInterval, idleInterval)
+			logger.LogInfo(context.Background(), common.LogText("system task runner started: runner=%s idle_interval=%s", runnerID, idleInterval))
 
-			ticker := time.NewTicker(systemTaskRunnerIdleInterval)
+			ticker := time.NewTicker(idleInterval)
 			defer ticker.Stop()
 
 			var lastScheduler time.Time
 			var lastStaleLockCleanup time.Time
+			var lastHistoryPrune time.Time
 			runPass := func() {
 				// The scheduler/stale-lock pass is throttled independently of the
 				// claim pass: wakeups (e.g. a manual log cleanup) should claim
 				// immediately without re-running the scheduler every time.
 				now := time.Now()
-				if now.Sub(lastStaleLockCleanup) >= systemTaskStaleLockInterval {
+				if now.Sub(lastStaleLockCleanup) >= staleLockInterval {
 					lastStaleLockCleanup = now
 					if err := model.ExpireStaleSystemTaskLocks(common.GetTimestamp()); err != nil {
 						logger.LogWarn(context.Background(), common.LogText("system task stale lock cleanup failed: %v", err))
 					}
 				}
-				if now.Sub(lastScheduler) >= systemTaskSchedulerInterval {
+				if now.Sub(lastScheduler) >= schedulerInterval {
 					lastScheduler = now
 					runSystemTaskScheduler()
+				}
+				if now.Sub(lastHistoryPrune) >= systemTaskHistoryPruneEvery {
+					lastHistoryPrune = now
+					if _, err := model.DeleteSystemTaskHistory(model.SystemTaskFilter{Type: model.SystemTaskTypeModelUpdate}); err != nil {
+						logger.LogWarn(context.Background(), common.LogText("system task history prune failed: %v", err))
+					}
 				}
 				runSystemTaskClaimPass(runnerID)
 			}

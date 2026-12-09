@@ -2,7 +2,10 @@ package middleware
 
 import (
 	"bytes"
+	"net/http"
+	"os"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -304,6 +307,16 @@ func setAccessTokenAuditParam(c *gin.Context, key string, value any) {
 	audit.entry.Other.Op.Params[key] = value
 }
 
+func shouldSkipSuccessReadAccessTokenAudit(c *gin.Context, status int, success bool) bool {
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("NEEDTOKEN_AUDIT_SKIP_SUCCESS_GET")), "true") {
+		return false
+	}
+	if !success || status >= http.StatusBadRequest {
+		return false
+	}
+	return c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead
+}
+
 func finishAccessTokenAudit(c *gin.Context) {
 	value, exists := c.Get(accessTokenAuditContextKey)
 	if !exists {
@@ -315,5 +328,8 @@ func finishAccessTokenAudit(c *gin.Context) {
 	}
 	audit.entry.Status = audit.writer.Status()
 	audit.entry.Success = auditResponseSuccess(audit.entry.Status, audit.writer.body.Bytes())
+	if shouldSkipSuccessReadAccessTokenAudit(c, audit.entry.Status, audit.entry.Success) {
+		return
+	}
 	model.RecordAuditLog(c, audit.entry)
 }
