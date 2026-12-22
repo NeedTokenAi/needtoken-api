@@ -2,21 +2,109 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, closed]
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'AGENTS.md'
+      - '.agents/**'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-# Checkout the event commit in both jobs. A PR merge ref can disappear while
+# Checkout the event commit in test jobs. A PR merge ref can disappear while
 # queued runs start, and a base branch can advance after the merge event.
 jobs:
+  changes:
+    name: Detect changed paths
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+
+    steps:
+      - name: Checkout
+        if: github.event_name == 'pull_request' && !startsWith(github.event.pull_request.head.ref, 'sync/upstream/')
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: ${{ github.event.pull_request.base.repo.full_name || github.repository }}
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+
+      - name: Detect changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" || "$HEAD_REF" == sync/upstream/* ]]; then
+            echo "backend=true" >> "$GITHUB_OUTPUT"
+            echo "frontend=true" >> "$GITHUB_OUTPUT"
+            echo "Force full CI for ${EVENT_NAME} (${HEAD_REF:-manual})"
+            exit 0
+          fi
+
+          changed_files=""
+          if git rev-parse --verify HEAD^1 >/dev/null 2>&1 && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            changed_files=$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD)
+          elif [[ -n "$BASE_SHA" && -n "$HEAD_SHA" ]]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA" "$HEAD_SHA" 2>/dev/null || true
+            if git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null && git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+              changed_files=$(git -c core.quotepath=false diff --name-only "$BASE_SHA" "$HEAD_SHA")
+            fi
+          fi
+
+          if [[ -z "$changed_files" ]]; then
+            echo "Unable to determine changed files; defaulting to full CI"
+            echo "backend=true" >> "$GITHUB_OUTPUT"
+            echo "frontend=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          backend=false
+          frontend=false
+          while IFS= read -r file; do
+            [[ -n "$file" ]] || continue
+            case "$file" in
+              .github/workflows/ci.yml)
+                backend=true
+                frontend=true
+                ;;
+              *.md | docs/* | AGENTS.md | .agents/*)
+                ;;
+              web/*)
+                frontend=true
+                ;;
+              .github/* | cloudflare/* | electron/* | e2e/* | \
+                LICENSE | NOTICE | .gitignore | .gitattributes | .dockerignore | .env.example | \
+                Dockerfile | Dockerfile.* | docker-compose*.yml | new-api.service)
+                ;;
+              *)
+                backend=true
+                ;;
+            esac
+          done <<< "$changed_files"
+
+          echo "backend=${backend}" >> "$GITHUB_OUTPUT"
+          echo "frontend=${frontend}" >> "$GITHUB_OUTPUT"
+          printf 'Changed files:\n%s\n' "$changed_files"
+          echo "Selected jobs: backend=${backend}, frontend=${frontend}"
+
   backend:
     name: Backend vet, build, and test
-    if: github.event.action != 'closed' || github.event.pull_request.merged == true
+    needs: changes
+    if: (github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false) && needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -26,7 +114,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          repository: ${{ github.event.pull_request.base.repo.full_name }}
+          repository: ${{ github.event.pull_request.base.repo.full_name || github.repository }}
           ref: ${{ github.sha }}
 
       - name: Set up Go
@@ -70,9 +158,10 @@ jobs:
 
   frontend:
     name: Frontend typecheck and test
-    if: github.event.action != 'closed' || github.event.pull_request.merged == true
+    needs: changes
+    if: (github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false) && needs.changes.outputs.frontend == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     defaults:
       run:
         working-directory: web
@@ -81,7 +170,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          repository: ${{ github.event.pull_request.base.repo.full_name }}
+          repository: ${{ github.event.pull_request.base.repo.full_name || github.repository }}
           ref: ${{ github.sha }}
 
       - name: Set up Bun

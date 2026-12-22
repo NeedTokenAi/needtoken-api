@@ -1,10 +1,8 @@
+# Disabled in NeedToken fork: production releases use Cloudflare Workers Builds on main.
+# Automatic tag triggers and multi-arch Docker jobs are disabled to prevent unintended runner bills.
 name: Publish Docker image (Multi-arch)
 
 on:
-  push:
-    tags:
-      - '*'
-      - '!nightly*'
   workflow_dispatch:
     inputs:
       tag:
@@ -14,6 +12,8 @@ on:
 
 jobs:
   build_single_arch:
+    # Disabled in NeedToken fork: production releases use Cloudflare Workers Builds.
+    if: false
     name: Build & push (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -104,10 +104,11 @@ jobs:
           echo '```' >> $GITHUB_STEP_SUMMARY
 
   create_manifests:
+    # Disabled in NeedToken fork: production releases use Cloudflare Workers Builds.
+    if: false
     name: Create multi-arch manifests
     needs: [build_single_arch]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
 
     permissions:
       id-token: write

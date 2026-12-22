@@ -1,3 +1,5 @@
+# Disabled in NeedToken fork: production releases use Cloudflare Workers Builds on main.
+# Manual multi-arch Docker branch builds are disabled to prevent unintended runner bills.
 name: Publish Docker image (manual branch)
 
 on:
@@ -10,6 +12,8 @@ on:
 
 jobs:
   prepare:
+    # Disabled in NeedToken fork: production releases use Cloudflare Workers Builds.
+    if: false
     name: Prepare Docker tags
     runs-on: ubuntu-latest
     outputs:
@@ -50,6 +54,8 @@ jobs:
           echo "Prepared Docker tags for $BRANCH_NAME at $SHORT_SHA"
 
   build_single_arch:
+    # Disabled in NeedToken fork: production releases use Cloudflare Workers Builds.
+    if: false
     name: Build & push (${{ matrix.arch }}) [native]
     needs: [prepare]
     strategy:
@@ -126,6 +132,8 @@ jobs:
           echo '```' >> $GITHUB_STEP_SUMMARY
 
   create_manifests:
+    # Disabled in NeedToken fork: production releases use Cloudflare Workers Builds.
+    if: false
     name: Create multi-arch manifests (Docker Hub)
     needs: [prepare, build_single_arch]
     runs-on: ubuntu-latest
