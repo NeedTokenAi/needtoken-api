@@ -5,16 +5,20 @@ name: ops-impact-check
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ops-impact-${{ github.event.action == 'closed' && 'closed' || 'review' }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event.action != 'closed' }}
+
 jobs:
   ops-impact:
     name: Ops impact & AI risk review
-    if: github.event_name != 'pull_request' || github.event.action != 'closed'
+    if: github.event_name == 'workflow_dispatch' || (github.event.action != 'closed' && github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

@@ -1,3 +1,5 @@
+# Disabled in NeedToken fork: production releases use Cloudflare Workers Builds on main.
+# Upstream GitCode release sync jobs are disabled to prevent unintended workflow runs.
 name: Sync Release to GitCode
 
 permissions:
@@ -23,8 +25,9 @@ concurrency:
 
 jobs:
   prepare-release:
+    # Disabled in NeedToken fork: production releases use Cloudflare Workers Builds.
+    if: false
     name: Create or update GitCode release
-    if: ${{ vars.GITCODE_REPOSITORY != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     outputs:
@@ -229,9 +232,10 @@ jobs:
           retention-days: 1
 
   gitcode-release-assets:
+    # Disabled in NeedToken fork: production releases use Cloudflare Workers Builds.
+    if: false
     name: Publish GitCode asset (${{ matrix.file_name }})
     needs: prepare-release
-    if: ${{ inputs.sync_files && needs.prepare-release.result == 'success' && needs.prepare-release.outputs.has_release_assets == 'true' }}
     strategy:
       fail-fast: false
       max-parallel: 4

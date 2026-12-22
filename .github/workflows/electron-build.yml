@@ -1,15 +1,14 @@
+# Disabled in NeedToken fork: production releases use Cloudflare Workers Builds on main.
+# Automatic tag triggers and Electron (windows-latest) jobs are disabled to prevent unintended runner bills.
 name: Build Electron App
 
 on:
-  push:
-    tags:
-      - '*'  # Triggers on version tags like v1.0.0
-      - '!*-*'  # Ignore pre-release tags like v1.0.0-beta
-      - '!*-alpha*' # Ignore alpha tags like v1.0.0-alpha
   workflow_dispatch:  # Allows manual triggering
 
 jobs:
   build:
+    # Disabled in NeedToken fork: production releases use Cloudflare Workers Builds.
+    if: false
     strategy:
       matrix:
         # os: [macos-latest, windows-latest]
@@ -122,9 +121,10 @@ jobs:
             electron/dist/*.exe
 
   release:
+    # Disabled in NeedToken fork: production releases use Cloudflare Workers Builds.
+    if: false
     needs: build
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: write
 

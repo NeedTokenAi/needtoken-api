@@ -1,3 +1,5 @@
+# Disabled in NeedToken fork: production releases use Cloudflare Workers Builds on main.
+# Automatic tag triggers and multi-platform (Linux/macOS/Windows) release jobs are disabled to prevent unintended runner bills.
 name: Release (Linux, macOS, Windows)
 permissions:
   contents: write
@@ -8,13 +10,11 @@ on:
       name:
         description: 'reason'
         required: false
-  push:
-    tags:
-      - '*'
-      - '!*-alpha*'
 
 jobs:
   linux:
+    # Disabled in NeedToken fork: production releases use Cloudflare Workers Builds.
+    if: false
     name: Linux Release
     runs-on: ubuntu-latest
     steps:
@@ -68,6 +68,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   macos:
+    # Disabled in NeedToken fork: production releases use Cloudflare Workers Builds.
+    if: false
     name: macOS Release
     runs-on: macos-latest
     steps:
@@ -117,6 +119,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   windows:
+    # Disabled in NeedToken fork: production releases use Cloudflare Workers Builds.
+    if: false
     name: Windows Release
     runs-on: windows-latest
     defaults:

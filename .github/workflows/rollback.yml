@@ -20,6 +20,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: rollback-${{ inputs.bad_merge_sha || github.ref }}
+  cancel-in-progress: false
+
 jobs:
   create-rollback-pr:
     name: Create safe revert PR
